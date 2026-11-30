@@ -1,3 +1,17 @@
+## v26.3.86 (2026-11-30)
+ * Record outgoing message parts as segments and derive message status from them
+ * Update to latest phonenumbers
+
+## v26.3.85 (2026-11-23)
+ * Treat channels of suspended workspaces as not found
+ * Run CI against PostgreSQL 18
+
+## v26.3.84 (2026-11-20)
+ * Discard database connections that turn read-only after a failover
+
+## v26.3.83 (2026-11-19)
+ * Send and receive Infobip messages via the Messages API
+
 ## v26.3.82 (2026-11-12)
  * Queue a contact_created task for contacts created outside of incoming messages and events
  * Send contact_created instead of new_contact on msg_received and event_received tasks
