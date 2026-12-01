@@ -1,0 +1,15 @@
+# Upstream files this fork removes on purpose, one path per line.
+#
+# A merge from upstream that changes one of them stops on a "deleted by us" conflict: keep it deleted. A file
+# upstream adds beside them arrives with the merge, and fork.yml's first step fails until it has been read.
+#
+# .github/workflows/ci.yml      tests against services nanoRP deployments do not run, and publishes a release for
+#                               every tag pushed. This fork publishes its own releases under upstream's tag names,
+#                               so it would publish each of them a second time.
+# .github/workflows/cla.yml     asks contributors to sign upstream's contributor agreement, with upstream's token.
+# .github/workflows/review.yml  calls a review service with upstream's credentials.
+#
+# The fork's check is .github/workflows/fork.yml.
+.github/workflows/ci.yml
+.github/workflows/cla.yml
+.github/workflows/review.yml

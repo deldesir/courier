@@ -1,0 +1,85 @@
+name: Fork
+
+# This fork's own check, and the only workflow in this directory.
+#
+# It runs the fork's tests in the mode the fork is deployed in ("nanoRP": no DynamoDB and no object store), against the PostgreSQL release those deployments run, which is
+# older than the one upstream tests on.
+#
+# Upstream's workflows are removed in this fork on purpose (.github/fork/removed lists them and says why). One
+# that upstream adds later arrives with a merge: the first step below fails until somebody has read it.
+#
+# Plain commands only, no actions, so that nothing outside this repository and the images named here runs.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    outputs:
+      go_image: ${{ steps.go.outputs.image }}
+    steps:
+      - name: Fetch the commit under test
+        run: |
+          git init -q .
+          git fetch -q --depth=1 "https://github.com/${GITHUB_REPOSITORY}" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+
+      - name: No workflow that has not been read
+        run: |
+          found=$(ls .github/workflows | sort | tr '\n' ' ' | sed 's/ $//')
+          if [ "$found" != "fork.yml" ]; then
+            echo "::error::Workflows in the tree: ${found}. Only fork.yml is expected. Read the new one, then remove it and add it to .github/fork/removed, or keep it and name it in this step."
+            exit 1
+          fi
+
+      - name: The Go image go.mod asks for
+        id: go
+        run: |
+          version=$(sed -n 's/^go \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' go.mod | head -1)
+          test -n "$version" || { echo "::error::no go directive found in go.mod"; exit 1; }
+          echo "image=golang:${version}-trixie" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Tests in the fork's mode
+    needs: plan
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ needs.plan.outputs.go_image }}
+
+    services:
+      valkey:
+        image: valkey/valkey:8.1-alpine
+        env:
+          # enough databases for test claims to be coordinated (see testsuite/valkey.go)
+          VALKEY_EXTRA_FLAGS: --databases 64
+      postgres:
+        # the PostgreSQL major release nanoRP deployments run; the suite resets this database from
+        # testsuite/testdata/schema.sql and data.sql
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: courier_test
+          POSTGRES_USER: courier_test
+          POSTGRES_PASSWORD: temba
+        options: --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 5
+
+    steps:
+      - name: Fetch the commit under test
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git init -q .
+          git fetch -q --depth=1 "https://github.com/${GITHUB_REPOSITORY}" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+
+      - name: Run tests
+        run: sh .github/fork/test.sh
