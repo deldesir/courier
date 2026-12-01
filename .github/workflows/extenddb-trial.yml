@@ -1,0 +1,115 @@
+name: ExtendDB trial
+
+# A trial, not a check. Nothing here gates a merge, and this branch is never merged.
+#
+# Question: can ExtendDB, a DynamoDB-compatible server, stand in for DynamoDB for this code base?
+#
+# Method: upstream's whole suite in upstream's mode, with the services upstream's own workflow starts beside it,
+# run twice. The only difference between the two runs is the DynamoDB stand-in: the one upstream tests with, and
+# ExtendDB's test image (SQLite behind it, plain HTTP). What fails in the second run and not in the first is
+# ExtendDB's. The first run is also the baseline for this fork in upstream's mode.
+#
+# This answers whether the API fits. It does not answer how ExtendDB behaves on PostgreSQL, behind TLS, which is
+# the form a deployment would run: that is a second trial.
+#
+# Both runs sign with the public example credential from AWS's documentation, because ExtendDB's test image only
+# accepts key ids of that form. The suite's own test credential is replaced at run time; no Go file changes in git.
+
+on:
+  push:
+    branches: [extenddb-trial]
+
+permissions:
+  contents: read
+
+jobs:
+  suite:
+    name: Upstream's suite on ${{ matrix.dynamo.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        dynamo:
+          - name: DynamoDB Local
+            image: amazon/dynamodb-local:3.3.1
+          - name: ExtendDB
+            image: extenddb/extenddb-dev:1.1.0
+    container:
+      image: golang:1.27-trixie
+
+    services:
+      valkey:
+        image: valkey/valkey:8.1-alpine
+        env:
+          # enough databases for test claims to be coordinated (see testsuite/valkey.go)
+          VALKEY_EXTRA_FLAGS: --databases 64
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_DB: courier_test
+          POSTGRES_USER: courier_test
+          POSTGRES_PASSWORD: temba
+        options: --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 5
+      s3:
+        image: chrislusf/seaweedfs:4.47
+        env:
+          AWS_ACCESS_KEY_ID: AKIAIOSFODNN7EXAMPLE
+          AWS_SECRET_ACCESS_KEY: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+        options: --health-cmd "curl -f http://localhost:8333/status" --health-interval 5s --health-timeout 2s --health-retries 10
+      dynamodb:
+        image: ${{ matrix.dynamo.image }}
+        env:
+          # the suite expects the stand-in on port 8000. ExtendDB's test image listens on 18080 unless told
+          # otherwise; DynamoDB Local listens on 8000 and ignores this
+          EXTENDDB__SERVER__PORT: "8000"
+
+    steps:
+      - name: Fetch the commit under test
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git init -q .
+          git fetch -q --depth=1 "https://github.com/${GITHUB_REPOSITORY}" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+
+      - name: Sign with the example credential
+        run: |
+          sed -i \
+            -e 's|t.Setenv("AWS_ACCESS_KEY_ID", "root")|t.Setenv("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE")|' \
+            -e 's|t.Setenv("AWS_SECRET_ACCESS_KEY", "tembatemba")|t.Setenv("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")|' \
+            testsuite/runtime.go
+          test "$(grep -c 'EXAMPLE' testsuite/runtime.go)" = 2
+
+      - name: The stand-in answers
+        run: |
+          for i in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -m 3 -w '%{http_code}' http://dynamodb:8000/ || true)
+            if [ "$code" != "000" ] && [ -n "$code" ]; then
+              echo "${{ matrix.dynamo.name }} answers on dynamodb:8000 with HTTP $code"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::nothing answers on dynamodb:8000 after a minute"
+          exit 1
+
+      - name: Run tests
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -count=1 -p=1 ./... 2>&1 | tee test.log
+
+      - name: What failed
+        if: always()
+        shell: bash
+        run: |
+          test -f test.log || { echo "no test log" >> "$GITHUB_STEP_SUMMARY"; exit 0; }
+          {
+            echo "## ${{ matrix.dynamo.name }}"
+            echo
+            echo "Packages passing: $(grep -c '^ok ' test.log); failing: $(grep -cE '^FAIL[[:space:]]' test.log)"
+            echo
+            echo '```'
+            { grep -E '^(--- FAIL|FAIL[[:space:]]|panic:)' test.log || true; } | sort | uniq | head -200
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
