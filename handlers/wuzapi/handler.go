@@ -339,7 +339,7 @@ func receiveReceipt(channel *models.Channel, payload *webhook, clog *models.Chan
 	var status models.MsgStatus
 	switch payload.State {
 	case "Delivered":
-		status = models.MsgStatusDelivered
+		status = models.MsgStatusRead
 	case "Read":
 		status = models.MsgStatusRead
 	case "ReadSelf":
