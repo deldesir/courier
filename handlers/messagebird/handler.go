@@ -91,6 +91,11 @@ type handler struct {
 	validateSignatures bool
 }
 
+// ReportsStatus declares that the provider reports on sent messages
+func (h *handler) ReportsStatus(*models.Channel) bool {
+	return true
+}
+
 func newHandler(channelType models.ChannelType, name string, validateSignatures bool) channels.NewHandlerFunc {
 	return func(rt *runtime.Runtime, r *channels.Routes) channels.Handler {
 		h := &handler{handlers.NewBaseHandler(rt, channelType, name), validateSignatures}
@@ -126,7 +131,7 @@ func (h *handler) receiveStatus(ctx context.Context, channel *models.Channel, r 
 		if !uuids.Is(receivedStatus.Reference) {
 			slog.Error("error converting Messagebird status reference to UUID", "uuid", receivedStatus.Reference)
 		} else {
-			status = models.NewStatusUpdate(channel, models.MsgUUID(receivedStatus.Reference), msgStatus, clog)
+			status = models.NewStatusUpdate(channel, models.MsgUUID(receivedStatus.Reference), msgStatus, clog).WithPartID(receivedStatus.ID)
 		}
 	}
 

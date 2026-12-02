@@ -1,3 +1,16 @@
+## v26.3.88 (2026-12-01)
+ * Stop writing sent, delivered and read reports on segments to their messages
+ * Pick up reports which overtake the sender within its own write
+ * Fail errored messages on a failed part
+ * Restore the test of plain msg UUID reports
+
+## v26.3.87 (2026-12-01)
+ * Record Twilio status callbacks on the reported part's segment
+ * Record Viber message tokens and MessageBird report IDs as parts, tolerating unparseable Viber tokens
+ * Only record segments for channels that report status, and record whole-message reports on a segment
+ * Don't record segments for Instagram and ignore its delivery entries
+ * Stop writing outgoing messages' external IDs to the message
+
 ## v26.3.86 (2026-11-30)
  * Record outgoing message parts as segments and derive message status from them
  * Update to latest phonenumbers
