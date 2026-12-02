@@ -32,6 +32,14 @@ var NanoRP = sync.OnceValue(func() bool {
 	return os.Getenv("COURIER_TEST_NANORP") != ""
 })
 
+// StoreOn returns whether the nanoRP suite keeps the DynamoDB store on: the mode of a deployment that runs a
+// DynamoDB-compatible server beside its own PostgreSQL, with S3 still off. It's selected by setting
+// COURIER_TEST_STORE in the environment beside COURIER_TEST_NANORP. The server's test image accepts only key
+// ids of AWS's form, so the suite signs with the documentation's example credential in this mode.
+var StoreOn = sync.OnceValue(func() bool {
+	return NanoRP() && os.Getenv("COURIER_TEST_STORE") != ""
+})
+
 // Runtime returns a runtime for the test environment with the runtime and models layer started - what most
 // tests want.
 func Runtime(t *testing.T) (context.Context, *runtime.Runtime) {
@@ -62,6 +70,10 @@ func NewRuntime(t *testing.T) *runtime.Runtime {
 	t.Setenv("AWS_ACCESS_KEY_ID", "root")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "tembatemba")
 	t.Setenv("AWS_REGION", "us-east-1")
+	if StoreOn() {
+		t.Setenv("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+	}
 
 	// configure S3 to use the dev stack's S3 (SeaweedFS)
 	cfg.S3Endpoint = "http://s3:8333"
@@ -73,9 +85,11 @@ func NewRuntime(t *testing.T) *runtime.Runtime {
 	cfg.SpoolDir = absPath("./_test_spool")
 
 	if NanoRP() {
-		cfg.DynamoTablePrefix = ""
 		cfg.S3AttachmentsBucket = ""
 		cfg.AttachmentsDir = t.TempDir()
+		if !StoreOn() {
+			cfg.DynamoTablePrefix = ""
+		}
 	}
 
 	// items spooled by a previous test run would be replayed into this run's reset database
