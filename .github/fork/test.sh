@@ -19,6 +19,7 @@ status=0
 go test -count=1 -p=1 -skip '^TestModelsSuite$|^TestWriteStatusUpdatesPartReportByUUID$|^TestWriteStatusUpdatesSegments$|^TestWriteStatusUpdatesSinglePart$' ./handlers/wuzapi/... ./core/models/... ./runtime/... || status=1
 
 # The mode of a deployment with the store on: DynamoDB on (a DynamoDB-compatible server at the suite's "dynamodb"
-# host), S3 still off. The same packages; the tests that read the store run here.
-COURIER_TEST_STORE=1 go test -count=1 -p=1 ./handlers/wuzapi/... ./core/models/... ./runtime/... || status=1
+# host), S3 still off. The same packages; the tests that read the store run here. TestModelsSuite drives the
+# services directly, S3 among them, and dereferences nil with S3 off: skipped here as above.
+COURIER_TEST_STORE=1 go test -count=1 -p=1 -skip '^TestModelsSuite$' ./handlers/wuzapi/... ./core/models/... ./runtime/... || status=1
 exit $status
