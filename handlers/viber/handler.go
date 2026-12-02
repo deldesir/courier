@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/buger/jsonparser"
 	"github.com/nyaruka/courier/v26/core/channels"
 	"github.com/nyaruka/courier/v26/core/models"
 	"github.com/nyaruka/courier/v26/handlers"
@@ -70,6 +71,11 @@ func init() {
 
 type handler struct {
 	handlers.BaseHandler
+}
+
+// ReportsStatus declares that the provider reports on sent messages
+func (h *handler) ReportsStatus(*models.Channel) bool {
+	return true
 }
 
 func newHandler(rt *runtime.Runtime, r *channels.Routes) channels.Handler {
@@ -429,6 +435,12 @@ func (h *handler) Send(ctx context.Context, msg *models.MsgOut, res *channels.Se
 				errorMessage = "General error"
 			}
 			return channels.ErrFailedWithReason(strconv.Itoa(respPayload.Status), errorMessage)
+		}
+
+		// read on its own so that a token we can't parse never fails a send Viber has accepted, and formatted as
+		// failed events report it
+		if token, err := jsonparser.GetInt(respBody, "message_token"); err == nil && token != 0 {
+			res.AddExternalID(fmt.Sprintf("%d", token))
 		}
 
 		keyboard = nil
