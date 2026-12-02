@@ -14,4 +14,5 @@ set -u
 
 export COURIER_TEST_NANORP=1
 
-go test -count=1 -p=1 -skip '^TestModelsSuite$' ./handlers/wuzapi/... ./core/models/... ./runtime/...
+# Three status tests of upstream v26.3.88 read the history store directly through a test helper, the same way.
+go test -count=1 -p=1 -skip '^TestModelsSuite$|^TestWriteStatusUpdatesPartReportByUUID$|^TestWriteStatusUpdatesSegments$|^TestWriteStatusUpdatesSinglePart$' ./handlers/wuzapi/... ./core/models/... ./runtime/...
