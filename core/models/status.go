@@ -36,10 +36,6 @@ type StatusUpdate struct {
 	// every distinct external ID the provider gave the parts of the message when it was sent - only set on the sender's
 	// own update, when the provider reports on them, and recorded as a segment each
 	SentExternalIDs_ []string `json:"sent_external_ids,omitempty" db:"-"`
-
-	// whether this update is a provider's report on the part of the message identified by ExternalIdentifier_, whether
-	// keyed by that ID or by msg UUID (see WithPartID) - serialized so it isn't lost when the update is spooled
-	ByExternalID_ bool `json:"by_external_id,omitempty" db:"-"`
 }
 
 func (s *StatusUpdate) EventUUID() uuids.UUID    { return uuids.UUID(s.MsgUUID_) }
@@ -68,9 +64,10 @@ func (s *StatusUpdate) SetSentExternalIDs(ids []string) {
 
 // whether this is a provider's report on one part of a message, identified by that part's external ID, which is recorded
 // on the part's segment, the message's status being derived from those of all its segments (see writeSegmentReports).
-// Errored reports bypass segments so that they keep their message level retry semantics.
+// Only the sender's own updates have no external ID. Errored reports bypass segments so that they keep their message
+// level retry semantics.
 func (s *StatusUpdate) isSegmentReport() bool {
-	return s.ByExternalID_ && s.ExternalIdentifier_ != "" && segmentStatuses[s.Status_]
+	return s.ExternalIdentifier_ != "" && segmentStatuses[s.Status_]
 }
 
 var segmentStatuses = map[MsgStatus]bool{
@@ -80,18 +77,12 @@ var segmentStatuses = map[MsgStatus]bool{
 // WithPartID identifies the part of the message that a report keyed by msg UUID is about, by the external ID the
 // provider gave it, so that the report is recorded on that part's segment like a report keyed by external ID. The ID
 // must be exactly what the sender recorded for that part, as any other value becomes a segment of its own which holds
-// the msg's status back.
+// the msg's status back. An empty ID leaves the report on the whole message.
 func (s *StatusUpdate) WithPartID(externalID string) *StatusUpdate {
-	s.ExternalIdentifier_ = externalID
-	s.ByExternalID_ = externalID != ""
+	if externalID != "" {
+		s.ExternalIdentifier_ = externalID
+	}
 	return s
-}
-
-// AsSinglePart is for a report keyed by msg UUID from a provider which reports on messages rather than their parts, and
-// records it on a single segment for the whole message, keyed by its UUID. That's only its sole segment if the send
-// returned no external IDs, so it's for handlers whose sends never do.
-func (s *StatusUpdate) AsSinglePart() *StatusUpdate {
-	return s.WithPartID(string(s.MsgUUID_))
 }
 
 // WithOtherURN adds a URN the provider reported for the recipient, to be added to their contact when this status
@@ -101,8 +92,18 @@ func (s *StatusUpdate) WithOtherURN(urn urns.URN) *StatusUpdate {
 	return s
 }
 
-// NewStatusUpdate creates a new status update for the given message UUID
+// NewStatusUpdate creates a provider's report on the message with the given UUID. It's recorded on a single segment for
+// the whole message, keyed by its UUID, which is only its sole segment if the send returned no external IDs - a
+// provider which reports on the parts it returned IDs for must say which part with WithPartID.
 func NewStatusUpdate(channel *Channel, uuid MsgUUID, status MsgStatus, clog *ChannelLog) *StatusUpdate {
+	s := NewSendStatusUpdate(channel, uuid, status, clog)
+	s.ExternalIdentifier_ = string(uuid)
+	return s
+}
+
+// NewSendStatusUpdate creates the sender's own update on the message with the given UUID, which is written to the
+// message itself
+func NewSendStatusUpdate(channel *Channel, uuid MsgUUID, status MsgStatus, clog *ChannelLog) *StatusUpdate {
 	return &StatusUpdate{
 		ChannelUUID_: channel.UUID(),
 		ChannelID_:   channel.ID(),
@@ -243,7 +244,6 @@ func writeStatusUpdatesToDB(ctx context.Context, rt *runtime.Runtime, statuses [
 	missingUUID := make([]*StatusUpdate, 0, len(statuses))
 	for _, s := range statuses {
 		if s.MsgUUID_ == "" {
-			s.ByExternalID_ = true
 			missingUUID = append(missingUUID, s)
 		}
 	}
@@ -329,12 +329,6 @@ SELECT m.uuid, sg.channel_id, sg.external_identifier
   JOIN msgs_msg m ON m.id = sg.msg_id
  WHERE (sg.channel_id, sg.external_identifier) IN (VALUES(:channel_id::int, :external_identifier))`
 
-// messages sent before segments were recorded can only be found by the external identifier of their first part
-const sqlResolveStatusByExternalIdentifier = `
-SELECT uuid, channel_id, external_identifier
-  FROM msgs_msg
- WHERE (channel_id, external_identifier) IN (VALUES(:channel_id::int, :external_identifier))`
-
 // tries to resolve msg UUIDs for the given statuses using their external identifiers
 func resolveStatusUpdateByExternalIdentifier(ctx context.Context, rt *runtime.Runtime, statuses []*StatusUpdate) error {
 	rc := rt.VK.Get()
@@ -365,21 +359,11 @@ func resolveStatusUpdateByExternalIdentifier(ctx context.Context, rt *runtime.Ru
 		return nil
 	}
 
-	notInCache, err = resolveStatusUpdatesByQuery(ctx, rt, sqlResolveStatusBySegment, notInCache)
-	if err != nil {
-		return err
-	}
-	if len(notInCache) == 0 {
-		return nil
-	}
-
-	_, err = resolveStatusUpdatesByQuery(ctx, rt, sqlResolveStatusByExternalIdentifier, notInCache)
-	return err
+	return resolveStatusUpdatesBySegment(ctx, rt, notInCache)
 }
 
-// sets msg UUIDs on the given statuses from a query which looks them up by channel and external ID, returning those
-// that it didn't find
-func resolveStatusUpdatesByQuery(ctx context.Context, rt *runtime.Runtime, query string, statuses []*StatusUpdate) ([]*StatusUpdate, error) {
+// sets msg UUIDs on the given statuses from the segments with their channel and external IDs
+func resolveStatusUpdatesBySegment(ctx context.Context, rt *runtime.Runtime, statuses []*StatusUpdate) error {
 	// create a mapping of channel id + external id -> statuses
 	statusesByExt := make(map[segmentKey][]*StatusUpdate, len(statuses))
 	for _, s := range statuses {
@@ -387,14 +371,14 @@ func resolveStatusUpdatesByQuery(ctx context.Context, rt *runtime.Runtime, query
 		statusesByExt[k] = append(statusesByExt[k], s)
 	}
 
-	sql, params, err := dbutil.BulkSQL(rt.DB, query, statuses)
+	sql, params, err := dbutil.BulkSQL(rt.DB, sqlResolveStatusBySegment, statuses)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	rows, err := rt.DB.QueryContext(ctx, sql, params...)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer rows.Close()
 
@@ -403,7 +387,7 @@ func resolveStatusUpdatesByQuery(ctx context.Context, rt *runtime.Runtime, query
 
 	for rows.Next() {
 		if err := rows.Scan(&msgUUID, &k.channelID, &k.externalID); err != nil {
-			return nil, fmt.Errorf("error scanning rows: %w", err)
+			return fmt.Errorf("error scanning rows: %w", err)
 		}
 
 		// find the statuses with this channel ID and external ID and update their msg UUID
@@ -411,17 +395,7 @@ func resolveStatusUpdatesByQuery(ctx context.Context, rt *runtime.Runtime, query
 			s.MsgUUID_ = msgUUID
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	unresolved := make([]*StatusUpdate, 0, len(statuses))
-	for _, s := range statuses {
-		if s.MsgUUID_ == "" {
-			unresolved = append(unresolved, s)
-		}
-	}
-	return unresolved, nil
+	return rows.Err()
 }
 
 // identifies a segment, i.e. a part of an outgoing message
@@ -478,8 +452,7 @@ const maxMsgLogUUIDs = 25
 // way: an assignment that writes an unchanged value doesn't count, but one that changes an indexed column - folder,
 // next_attempt - after a message is wired would cost every status update on the table.
 //
-// An outgoing message's external IDs live on its segments, so its external_identifier is never written here - it's
-// only set on messages sent before segments were recorded, which are still resolved by it.
+// An outgoing message's external IDs live on its segments, so its external_identifier is never written here.
 //
 // An update with no log UUID is a report already logged on its segment, so it's only written if it changes the message.
 //
@@ -673,11 +646,10 @@ func lockMsgs(ctx context.Context, rt *runtime.Runtime, tx *sqlx.Tx, statuses []
 //
 // A wired message's status is derived from its segments by readers, so a report on one of them only changes the
 // message itself when it fails it, which is kept on the message as it's what puts it in the failed folder. Its other
-// changes are only returned to be recorded in its history. A message whose own status is past wired was sent before
-// statuses were derived from segments, so it still takes the derived status. An errored message is still failed by a
-// failed part, rather than retried. And any other message, which isn't wired yet because its sender's write hasn't
-// landed, or is queued to be resent, isn't changed at all - for the former the sender's write picks up the status, see
-// writeOvertakenStatus.
+// changes are only returned to be recorded in its history. An errored message is still failed by a failed part, rather
+// than retried, as is one whose own status is past wired because it was sent before statuses were derived from
+// segments - their other reports only change their segments. And a message that isn't wired yet because its sender's
+// write hasn't landed isn't changed at all, as that write picks up the status (see writeOvertakenStatus).
 func writeSegmentReports(
 	ctx context.Context, rt *runtime.Runtime, tx *sqlx.Tx, statuses []*StatusUpdate,
 ) ([]*StatusUpdate, []*StatusChange, []*contactNewURNs, error) {
@@ -748,9 +720,7 @@ func writeSegmentReports(
 			} else if segmentsStatusRank[r.StatusAfter] > segmentsStatusRank[r.StatusBefore] {
 				changes = append(changes, r.change())
 			}
-		case MsgStatusSent, MsgStatusDelivered, MsgStatusRead:
-			msgUpdate()
-		case MsgStatusErrored:
+		case MsgStatusErrored, MsgStatusSent, MsgStatusDelivered, MsgStatusRead:
 			if r.StatusAfter == MsgStatusFailed {
 				msgUpdate()
 			}

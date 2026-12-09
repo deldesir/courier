@@ -1,3 +1,28 @@
+## v26.3.94 (2026-12-04)
+ * Add an HTTP client without access control for handlers with trusted URLs
+
+## v26.3.93 (2026-12-03)
+ * Read deleted_on to tell whether a channel is deleted
+ * Make contacts_contact.uuid a native uuid column in test schema
+
+## v26.3.92 (2026-12-03)
+ * Record DartMedia message parts as segments and test a send whose later part is rejected
+ * Add fixed-length part IDs for providers that report on parts without IDs
+
+## v26.3.91 (2026-12-02)
+ * Stop writing contacts_contact.is_active
+
+## v26.3.90 (2026-12-02)
+ * Look up status reports by message UUID by default instead of the external identifier stored on messages
+ * Make handlers' status reports keyed by message UUID and part reports by default
+ * Stop part reports updating messages stored past wired
+ * Still fail messages stored past wired on a failed part
+ * Ignore MessageBird reports with no id
+ * Simplify resolving statuses by segment and share the sent external IDs cache with tests
+
+## v26.3.89 (2026-12-02)
+ * Read contact deleted_on instead of is_active
+
 ## v26.3.88 (2026-12-01)
  * Stop writing sent, delivered and read reports on segments to their messages
  * Pick up reports which overtake the sender within its own write

@@ -24,6 +24,7 @@ func TestInsertContact(t *testing.T) {
 
 	contact := &models.Contact{
 		OrgID_:      1,
+		UUID_:       "2f1c3b0e-6a4d-4f6e-9c4b-3d5e8a7b1c20",
 		Name_:       null.String("Test"),
 		URNID_:      models.NilContactURNID,
 		CreatedBy_:  1,
@@ -37,7 +38,33 @@ func TestInsertContact(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NoError(t, tx.Commit())
 
-	assertdb.Query(t, rt.DB, "SELECT count(*) FROM contacts_contact WHERE org_id = 1 AND name = 'Test'").Returns(1)
+	assertdb.Query(t, rt.DB, "SELECT count(*) FROM contacts_contact WHERE org_id = 1 AND name = 'Test' AND uuid = '2f1c3b0e-6a4d-4f6e-9c4b-3d5e8a7b1c20'").Returns(1)
+}
+
+func TestGetContactDeleted(t *testing.T) {
+	ctx, rt := testsuite.Runtime(t)
+	testsuite.ResetDB(t, rt)
+
+	defer testsuite.ResetDB(t, rt)
+
+	ch, err := models.GetChannel(ctx, "KN", "dbc126ed-66bc-4e28-b67b-81dc3327c95d")
+	require.NoError(t, err)
+
+	getContact := func() *models.Contact {
+		clog := models.NewChannelLog(models.ChannelLogTypeReceive, ch, nil, nil)
+		contact, err := models.GetContact(ctx, rt, ch, "tel:+12067799192", nil, "", false, clog)
+		require.NoError(t, err)
+		return contact
+	}
+
+	contact := getContact()
+	require.NotNil(t, contact)
+	assert.Equal(t, models.ContactID(100), contact.ID_)
+
+	// a deleted contact isn't found by its URN
+	rt.DB.MustExec(`UPDATE contacts_contact SET deleted_on = NOW() WHERE id = 100`)
+
+	assert.Nil(t, getContact())
 }
 
 func TestContactLimit(t *testing.T) {
