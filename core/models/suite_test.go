@@ -381,7 +381,7 @@ func (ts *ModelsTestSuite) TestMsgStatus() {
 
 	updateStatusByUUID := func(uuid models.MsgUUID, status models.MsgStatus, newExtID string) *models.ChannelLog {
 		clog := models.NewChannelLog(models.ChannelLogTypeMsgStatus, channel, nil, nil)
-		statusObj := models.NewStatusUpdate(channel, uuid, status, clog)
+		statusObj := models.NewSendStatusUpdate(channel, uuid, status, clog)
 		if newExtID != "" {
 			statusObj.SetSentExternalIDs([]string{newExtID})
 		}
@@ -492,7 +492,8 @@ func (ts *ModelsTestSuite) TestMsgStatus() {
 	ts.Equal(m.ExternalIdentifier, null.String("ext2"))
 	ts.Equal([]string(nil), []string(m.LogUUIDs))
 
-	// update to FAILED using external id
+	// update to FAILED using the external id of its segment
+	ts.rt.DB.MustExec(`INSERT INTO msgs_msgsegment(channel_id, external_identifier, msg_id, status) VALUES($1, 'ext1', $2, 'W')`, channel.ID(), 10000)
 	clog5 := updateStatusByExtID("ext1", models.MsgStatusFailed)
 
 	m = testsuite.ReadDBMsg(ts.T(), ts.rt, "0199df0f-9f82-7689-b02d-f34105991321")
@@ -526,7 +527,12 @@ func (ts *ModelsTestSuite) TestMsgStatus() {
 	ts.rt.DB.MustExec(`UPDATE msgs_msg SET status = 'Q', sent_on = NULL WHERE id = $1`, 10000)
 	ts.rt.DB.MustExec(`DELETE FROM msgs_msgsegment WHERE msg_id = $1`, 10000)
 
-	// a report which overtakes the sender's write is recorded on its segment, but can't change the msg yet
+	// a report which overtakes the sender's write is found from the external ID the sender cached, and recorded on its
+	// segment, but can't change the msg yet
+	vc := ts.rt.VK.Get()
+	err := models.SentExternalIDs.Set(ctx, vc, fmt.Sprintf("%d|ext1", channel.ID()), "0199df0f-9f82-7689-b02d-f34105991321")
+	vc.Close()
+	ts.Require().NoError(err)
 	updateStatusByExtID("ext1", models.MsgStatusSent)
 
 	m = testsuite.ReadDBMsg(ts.T(), ts.rt, "0199df0f-9f82-7689-b02d-f34105991321")
@@ -627,7 +633,7 @@ func (ts *ModelsTestSuite) TestMsgStatusSocketPublish() {
 	ts.rt.DB.MustExec(`UPDATE msgs_msg SET status = 'Q', sent_on = NULL WHERE id = $1`, 10001)
 
 	// write a status update before the contact's socket is subscribed... nothing is published
-	status := models.NewStatusUpdate(channel, "0199df10-10dc-7e6e-834b-3d959ece93b2", models.MsgStatusSent, clog)
+	status := models.NewSendStatusUpdate(channel, "0199df10-10dc-7e6e-834b-3d959ece93b2", models.MsgStatusSent, clog)
 	ts.NoError(models.WriteStatusUpdate(ctx, ts.rt, status))
 	models.FlushStatusWriter()
 
@@ -638,7 +644,7 @@ func (ts *ModelsTestSuite) TestMsgStatusSocketPublish() {
 	ts.NoError(err)
 	defer vc.Do("DEL", centrifugo.SubscriptionKey(socket))
 
-	status = models.NewStatusUpdate(channel, "0199df10-10dc-7e6e-834b-3d959ece93b2", models.MsgStatusDelivered, clog)
+	status = models.NewSendStatusUpdate(channel, "0199df10-10dc-7e6e-834b-3d959ece93b2", models.MsgStatusDelivered, clog)
 	ts.NoError(models.WriteStatusUpdate(ctx, ts.rt, status))
 	models.FlushStatusWriter()
 
@@ -663,7 +669,7 @@ func (ts *ModelsTestSuite) TestSentExternalIDCaching() {
 	testsuite.ResetValkey(ts.T(), ts.rt)
 
 	// create a status update from a send which will have a UUID and an external ID
-	status1 := models.NewStatusUpdate(channel, "0199df0f-9f82-7689-b02d-f34105991321", models.MsgStatusSent, clog)
+	status1 := models.NewSendStatusUpdate(channel, "0199df0f-9f82-7689-b02d-f34105991321", models.MsgStatusSent, clog)
 	status1.SetSentExternalIDs([]string{"ex457"})
 	err := models.WriteStatusUpdate(ctx, ts.rt, status1)
 	ts.NoError(err)
@@ -809,7 +815,7 @@ func (ts *ModelsTestSuite) TestOutgoingQueue() {
 	// mark this message as dealt with, with the provider having reported the URN we sent to, one the contact already
 	// has, and a new one for the recipient
 	// and the send having cost 5 of the channel's 10 TPS
-	status := models.NewStatusUpdate(msg.Channel(), msg.UUID(), models.MsgStatusWired, clog)
+	status := models.NewSendStatusUpdate(msg.Channel(), msg.UUID(), models.MsgStatusWired, clog)
 	otherURNs := []urns.URN{"tel:+12067799192", "whatsapp:US.9999", "whatsapp:US.4321"}
 	models.OnSendComplete(ctx, ts.rt, msg, status, 5, otherURNs, clog)
 
@@ -844,7 +850,7 @@ func (ts *ModelsTestSuite) TestOutgoingQueue() {
 	ts.False(sent)
 
 	// write an error for our original message
-	err = models.WriteStatusUpdate(ctx, ts.rt, models.NewStatusUpdate(msg.Channel(), msg.UUID(), models.MsgStatusErrored, clog))
+	err = models.WriteStatusUpdate(ctx, ts.rt, models.NewSendStatusUpdate(msg.Channel(), msg.UUID(), models.MsgStatusErrored, clog))
 	ts.NoError(err)
 
 	// message should no longer be considered sent
@@ -884,7 +890,7 @@ func (ts *ModelsTestSuite) TestOutgoingQueueDoneWithExpiredContext() {
 	cancel()
 
 	clog := models.NewChannelLog(models.ChannelLogTypeUnknown, msg.Channel(), nil, nil)
-	status := models.NewStatusUpdate(msg.Channel(), msg.UUID(), models.MsgStatusErrored, clog)
+	status := models.NewSendStatusUpdate(msg.Channel(), msg.UUID(), models.MsgStatusErrored, clog)
 	models.OnSendComplete(expired, ts.rt, msg, status, 5, nil, clog)
 
 	debtUntil, err := redis.Float64(r.Do("HGET", "{msgs}:ch:dbc126ed-66bc-4e28-b67b-81dc3327c95d", "debt_until"))
@@ -1713,7 +1719,7 @@ func (ts *ModelsTestSuite) TestSpools() {
 
 	// spool a status update for an existing message
 	ts.rt.DB.MustExec(`UPDATE msgs_msg SET status = 'Q' WHERE id = $1`, 10001)
-	status := models.NewStatusUpdate(channel, "0199df10-10dc-7e6e-834b-3d959ece93b2", models.MsgStatusSent, clog)
+	status := models.NewSendStatusUpdate(channel, "0199df10-10dc-7e6e-834b-3d959ece93b2", models.MsgStatusSent, clog)
 	ts.NoError(models.StatusSpool().Add([]*models.StatusUpdate{status}))
 	ts.Equal(1, models.StatusSpool().Size())
 

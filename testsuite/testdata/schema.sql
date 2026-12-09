@@ -23,6 +23,7 @@ DROP TABLE IF EXISTS channels_channel CASCADE;
 CREATE TABLE channels_channel (
     id serial primary key,
     is_active boolean NOT NULL,
+    deleted_on timestamp with time zone,
     created_on timestamp with time zone NOT NULL,
     modified_on timestamp with time zone NOT NULL,
     uuid uuid NOT NULL UNIQUE,
@@ -39,10 +40,10 @@ CREATE TABLE channels_channel (
 DROP TABLE IF EXISTS contacts_contact CASCADE;
 CREATE TABLE contacts_contact (
     id serial primary key,
-    is_active boolean NOT NULL,
+    deleted_on timestamp with time zone,
     created_on timestamp with time zone NOT NULL,
     modified_on timestamp with time zone NOT NULL,
-    uuid character varying(36) NOT NULL UNIQUE,
+    uuid uuid NOT NULL UNIQUE,
     name character varying(128),
     language character varying(3),
     status character varying(1) NOT NULL,
