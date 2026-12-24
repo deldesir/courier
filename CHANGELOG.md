@@ -1,3 +1,35 @@
+## v26.3.101 (2026-12-17)
+ * Fail MTN and JioChat sends when a token response has no access token, rather than retrying
+ * Authenticate Slack and RocketChat webhooks, cap request bodies and clean up multipart temp files
+ * Fix handlers reporting the wrong status for failed or delivered messages
+ * Fix handlers dropping or mangling message content
+ * Keep split parts within max for multibyte text and don't decode text that only looks like base64
+ * Recover handler send panics, fix status retries and shutdown order
+ * Update to gocommon v1.102.2 and phonenumbers v2.1.2
+
+## v26.3.100 (2026-12-17)
+ * Update to gocommon v1.102.1 and other dependencies
+ * Limit the permissions of workflow tokens
+ * Pull CI images through mirror.gcr.io
+
+## v26.3.99 (2026-12-16)
+ * Nudge mailroom with the process_contact_queue task name
+
+## v26.3.98 (2026-12-15)
+ * Simplify core by sharing duplicated helpers and dropping redundant work
+
+## v26.3.97 (2026-12-14)
+ * Only nudge mailroom once per drain of a contact's queue
+
+## v26.3.96 (2026-12-10)
+ * Push mailroom tasks with gocommon's FairV3
+
+## v26.3.95 (2026-12-09)
+ * Treat WhatsApp rejections as failed sends rather than unparseable responses, including those with a JSON body that isn't an error
+ * Use a GitHub App token for CLA signatures
+ * Let Code Review run on PRs opened by the Roost agents
+ * Drop channels_channel.is_active from the test schema
+
 ## v26.3.94 (2026-12-04)
  * Add an HTTP client without access control for handlers with trusted URLs
 

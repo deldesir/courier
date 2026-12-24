@@ -201,20 +201,19 @@ func (w *Sender) sendMessage(msg *models.MsgOut) {
 		log = log.With("quick_replies", msg.QuickReplies())
 	}
 
-	// if this is a resend, clear our sent status
+	var sent bool
 	if msg.IsResend() {
-		err := models.ClearMsgSent(sendCTX, rt, msg.UUID())
-		if err != nil {
+		// clear our sent status so that it can be sent again
+		if err := models.ClearMsgSent(sendCTX, rt, msg.UUID()); err != nil {
 			log.Error("error clearing sent status for msg", "error", err)
 		}
-	}
-
-	// was this msg already sent? (from a double queue?)
-	sent, err := models.WasMsgSent(sendCTX, rt, msg.UUID())
-
-	// failing on a lookup isn't a halting problem but we should log it
-	if err != nil {
-		log.Error("error looking up msg was sent", "error", err)
+	} else {
+		// was this msg already sent? (from a double queue?) - failing on a lookup isn't a halting problem but we
+		// should log it
+		var err error
+		if sent, err = models.WasMsgSent(sendCTX, rt, msg.UUID()); err != nil {
+			log.Error("error looking up msg was sent", "error", err)
+		}
 	}
 
 	var status *models.StatusUpdate
@@ -226,6 +225,14 @@ func (w *Sender) sendMessage(msg *models.MsgOut) {
 	}
 
 	clog := models.NewChannelLogForSend(msg, redactValues)
+
+	// ends and writes our log - unless this channel type doesn't store them
+	writeClog := func() {
+		clog.End()
+		if handler == nil || handler.StoreChannelLogs() {
+			models.WriteChannelLog(rt, clog)
+		}
+	}
 
 	if handler == nil {
 		// if there's no handler, create a FAILED status for it
@@ -244,8 +251,6 @@ func (w *Sender) sendMessage(msg *models.MsgOut) {
 		// the provider didn't take it, so put it back rather than counting it as an attempt, writing no status as it's
 		// still queued
 		if notSent {
-			clog.End()
-
 			requeueCTX, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 
@@ -257,9 +262,7 @@ func (w *Sender) sendMessage(msg *models.MsgOut) {
 				log.Info("provider didn't take message, requeued")
 			}
 
-			if handler.StoreChannelLogs() {
-				models.WriteChannelLog(rt, clog)
-			}
+			writeClog()
 			return
 		}
 	}
@@ -272,12 +275,7 @@ func (w *Sender) sendMessage(msg *models.MsgOut) {
 		log.Info("error writing msg status", "error", err)
 	}
 
-	clog.End()
-
-	// write our logs as well - unless this channel type doesn't store them
-	if handler == nil || handler.StoreChannelLogs() {
-		models.WriteChannelLog(rt, clog)
-	}
+	writeClog()
 
 	// mark our send task as complete
 	var cost int
@@ -294,7 +292,7 @@ func (w *Sender) sendMessage(msg *models.MsgOut) {
 func (w *Sender) sendByHandler(ctx context.Context, h channels.Handler, m *models.MsgOut, clog *models.ChannelLog, log *slog.Logger) (*models.StatusUpdate, *channels.SendResult, bool) {
 	rt := w.foreman.rt
 	res := &channels.SendResult{}
-	err := h.Send(ctx, m, res, clog)
+	err := safeSend(ctx, h, m, res, clog)
 
 	// if the channel can't take any more for now, stop popping its messages so they wait in our queue rather than its
 	paused := false
@@ -351,4 +349,17 @@ func (w *Sender) sendByHandler(ctx context.Context, h channels.Handler, m *model
 	}
 
 	return status, res, notSent
+}
+
+// safeSend calls the handler's Send, turning a panic into an error, as nothing above it recovers and the message would
+// crash the process again each time it's retried
+func safeSend(ctx context.Context, h channels.Handler, m *models.MsgOut, res *channels.SendResult, clog *models.ChannelLog) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			runtime.PanicHandler(p, map[string]string{"channel_type": string(h.ChannelType())})
+			err = fmt.Errorf("panic sending message: %v", p)
+		}
+	}()
+
+	return h.Send(ctx, m, res, clog)
 }
