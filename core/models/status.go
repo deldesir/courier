@@ -67,11 +67,8 @@ func (s *StatusUpdate) SetSentExternalIDs(ids []string) {
 // Only the sender's own updates have no external ID. Errored reports bypass segments so that they keep their message
 // level retry semantics.
 func (s *StatusUpdate) isSegmentReport() bool {
-	return s.ExternalIdentifier_ != "" && segmentStatuses[s.Status_]
-}
-
-var segmentStatuses = map[MsgStatus]bool{
-	MsgStatusWired: true, MsgStatusSent: true, MsgStatusDelivered: true, MsgStatusRead: true, MsgStatusFailed: true,
+	_, isSegmentStatus := segmentsStatusRank[s.Status_]
+	return s.ExternalIdentifier_ != "" && isSegmentStatus
 }
 
 // WithPartID identifies the part of the message that a report keyed by msg UUID is about, by the external ID the
@@ -115,13 +112,9 @@ func NewSendStatusUpdate(channel *Channel, uuid MsgUUID, status MsgStatus, clog 
 
 // NewStatusUpdateByExternalID creates a new status update for the given external id
 func NewStatusUpdateByExternalID(channel *Channel, externalID string, status MsgStatus, clog *ChannelLog) *StatusUpdate {
-	return &StatusUpdate{
-		ChannelUUID_:        channel.UUID(),
-		ChannelID_:          channel.ID(),
-		ExternalIdentifier_: externalID,
-		Status_:             status,
-		LogUUID:             clog.UUID,
-	}
+	s := NewSendStatusUpdate(channel, "", status, clog)
+	s.ExternalIdentifier_ = externalID
+	return s
 }
 
 // WriteStatusUpdate queues the passed in status update to be written to the database by the batched status writer
@@ -140,7 +133,7 @@ func WriteStatusUpdate(ctx context.Context, rt *runtime.Runtime, status *StatusU
 			defer rc.Close()
 
 			for _, extID := range status.SentExternalIDs_ {
-				err := sentExternalIDs.Set(ctx, rc, fmt.Sprintf("%d|%s", status.ChannelID_, extID), string(status.MsgUUID()))
+				err := sentExternalIDs.Set(ctx, rc, sentExternalIDKey(status.ChannelID_, extID), string(status.MsgUUID()))
 				if err != nil {
 					log.Error("error recording external id", "error", err)
 				}
@@ -189,13 +182,13 @@ func flushStatuses(ctx context.Context, rt *runtime.Runtime, batch []*StatusUpda
 	ctx, cancel := context.WithTimeout(ctx, time.Second*30)
 	defer cancel()
 
-	unresolved, err := writeStatusUpdatesToDB(ctx, rt, batch)
+	unresolved, unwritten, err := writeStatusUpdatesToDB(ctx, rt, batch)
 	if err != nil {
-		return nil, err // no partial success from a batched update so retry the whole batch later
+		// respool only what wasn't committed, as reapplying an update can count an errored attempt twice
+		slog.Error("error writing spooled statuses", "error", err)
+		return unwritten, nil
 	}
-	for _, s := range unresolved {
-		slog.Warn(fmt.Sprintf("unable to find message with channel_id=%d and external_identifier=%s", s.ChannelID_, s.ExternalIdentifier_))
-	}
+	logUnresolved(slog.Default(), unresolved)
 	return nil, nil
 }
 
@@ -203,14 +196,14 @@ func flushStatuses(ctx context.Context, rt *runtime.Runtime, batch []*StatusUpda
 func writeStatusUpdates(ctx context.Context, rt *runtime.Runtime, batch []*StatusUpdate) {
 	log := slog.With("comp", "status writer")
 
-	unresolved, err := writeStatusUpdatesToDB(ctx, rt, batch)
+	unresolved, unwritten, err := writeStatusUpdatesToDB(ctx, rt, batch)
 
-	// if we received an error, try again one at a time (in case it is one value hanging us up)
+	// if we received an error, try what wasn't committed again one at a time (in case it is one value hanging us up)
 	if err != nil {
 		var toSpool []*StatusUpdate
 
-		for _, s := range batch {
-			_, err = writeStatusUpdatesToDB(ctx, rt, []*StatusUpdate{s})
+		for _, s := range unwritten {
+			_, _, err = writeStatusUpdatesToDB(ctx, rt, []*StatusUpdate{s})
 			if err != nil {
 				log := log.With("msg_uuid", s.MsgUUID())
 
@@ -231,15 +224,19 @@ func writeStatusUpdates(ctx context.Context, rt *runtime.Runtime, batch []*Statu
 			}
 		}
 	} else {
-		for _, s := range unresolved {
-			log.Warn(fmt.Sprintf("unable to find message with channel_id=%d and external_identifier=%s", s.ChannelID_, s.ExternalIdentifier_))
-		}
+		logUnresolved(log, unresolved)
+	}
+}
+
+func logUnresolved(log *slog.Logger, unresolved []*StatusUpdate) {
+	for _, s := range unresolved {
+		log.Warn(fmt.Sprintf("unable to find message with channel_id=%d and external_identifier=%s", s.ChannelID_, s.ExternalIdentifier_))
 	}
 }
 
 // writes a batch of msg status updates to the database - messages that can't be resolved are returned and aren't
-// considered an error
-func writeStatusUpdatesToDB(ctx context.Context, rt *runtime.Runtime, statuses []*StatusUpdate) ([]*StatusUpdate, error) {
+// considered an error. On error, also returns the updates which weren't committed.
+func writeStatusUpdatesToDB(ctx context.Context, rt *runtime.Runtime, statuses []*StatusUpdate) ([]*StatusUpdate, []*StatusUpdate, error) {
 	// get the statuses which are missing msg UUIDs
 	missingUUID := make([]*StatusUpdate, 0, len(statuses))
 	for _, s := range statuses {
@@ -250,7 +247,7 @@ func writeStatusUpdatesToDB(ctx context.Context, rt *runtime.Runtime, statuses [
 
 	if len(missingUUID) > 0 {
 		if err := resolveStatusUpdateByExternalIdentifier(ctx, rt, missingUUID); err != nil {
-			return nil, fmt.Errorf("error resolving status updates by external identifier: %w", err)
+			return nil, statuses, fmt.Errorf("error resolving status updates by external identifier: %w", err)
 		}
 	}
 
@@ -265,11 +262,19 @@ func writeStatusUpdatesToDB(ctx context.Context, rt *runtime.Runtime, statuses [
 		}
 	}
 
+	var unwritten []*StatusUpdate
+	var writeErr error
+
 	if len(resolved) > 0 {
-		changes, err := WriteStatusUpdates(ctx, rt, resolved)
-		if err != nil {
-			return nil, fmt.Errorf("error writing resolved status updates: %w", err)
+		var changes []*StatusChange
+		changes, unwritten, writeErr = writeStatusUpdateRounds(ctx, rt, resolved)
+		if writeErr != nil {
+			writeErr = fmt.Errorf("error writing resolved status updates: %w", writeErr)
 		}
+
+		// an errored report resolved by external id couldn't clear the sent flag when it was queued, and without that
+		// the retry would be skipped as a duplicate send
+		clearSentOfErrored(ctx, rt, changes)
 
 		for _, c := range changes {
 			if !rt.Dynamo.Enabled() {
@@ -292,7 +297,22 @@ func writeStatusUpdatesToDB(ctx context.Context, rt *runtime.Runtime, statuses [
 		}
 	}
 
-	return unresolved, nil
+	if writeErr != nil {
+		// unresolved updates aren't retried, so log them as when the write succeeds
+		logUnresolved(slog.Default(), unresolved)
+		return nil, unwritten, writeErr
+	}
+	return unresolved, nil, nil
+}
+
+func clearSentOfErrored(ctx context.Context, rt *runtime.Runtime, changes []*StatusChange) {
+	for _, c := range changes {
+		if c.MsgStatus == MsgStatusErrored {
+			if err := ClearMsgSent(ctx, rt, c.MsgUUID); err != nil {
+				slog.Error("error clearing sent flag", "error", err, "msg_uuid", c.MsgUUID)
+			}
+		}
+	}
 }
 
 // counts the messages which the given changes failed on their channels, logging rather than failing on errors since
@@ -329,6 +349,10 @@ SELECT m.uuid, sg.channel_id, sg.external_identifier
   JOIN msgs_msg m ON m.id = sg.msg_id
  WHERE (sg.channel_id, sg.external_identifier) IN (VALUES(:channel_id::int, :external_identifier))`
 
+func sentExternalIDKey(channelID ChannelID, extID string) string {
+	return fmt.Sprintf("%d|%s", channelID, extID)
+}
+
 // tries to resolve msg UUIDs for the given statuses using their external identifiers
 func resolveStatusUpdateByExternalIdentifier(ctx context.Context, rt *runtime.Runtime, statuses []*StatusUpdate) error {
 	rc := rt.VK.Get()
@@ -336,7 +360,7 @@ func resolveStatusUpdateByExternalIdentifier(ctx context.Context, rt *runtime.Ru
 
 	chAndExtKeys := make([]string, len(statuses))
 	for i, s := range statuses {
-		chAndExtKeys[i] = fmt.Sprintf("%d|%s", s.ChannelID_, s.ExternalIdentifier_)
+		chAndExtKeys[i] = sentExternalIDKey(s.ChannelID_, s.ExternalIdentifier_)
 	}
 	cachedUUIDs, err := sentExternalIDs.MGet(ctx, rc, chAndExtKeys...)
 	if err != nil {
@@ -770,15 +794,28 @@ func writeOvertakenStatus(ctx context.Context, rt *runtime.Runtime, tx *sqlx.Tx,
 // WriteStatusUpdates writes the given status updates to the database and returns the resulting changes in message
 // status. Updates which don't change a message's status - because it's already moved past them - aren't returned.
 func WriteStatusUpdates(ctx context.Context, rt *runtime.Runtime, statuses []*StatusUpdate) ([]*StatusChange, error) {
+	changes, _, err := writeStatusUpdateRounds(ctx, rt, statuses)
+	if err != nil {
+		return nil, err
+	}
+	return changes, nil
+}
+
+// writeStatusUpdateRounds is WriteStatusUpdates, but on error it also returns the changes from the rounds which were
+// committed and the updates which weren't, so that only those are retried
+func writeStatusUpdateRounds(ctx context.Context, rt *runtime.Runtime, statuses []*StatusUpdate) ([]*StatusChange, []*StatusUpdate, error) {
 	changes := make([]*StatusChange, 0, len(statuses))
 	newURNs := make([]*contactNewURNs, 0)
 
 	if err := writeSentSegments(ctx, rt, statuses); err != nil {
-		return nil, err
+		return nil, statuses, err
 	}
 
 	// a single bulk update can only apply one update per message - postgres silently drops the others - so updates for
 	// the same message are written in successive rounds, each holding at most one per message, in the order queued
+	var unwritten []*StatusUpdate
+	var err error
+
 	for len(statuses) > 0 {
 		round := make([]*StatusUpdate, 0, len(statuses))
 		rest := make([]*StatusUpdate, 0)
@@ -793,9 +830,12 @@ func WriteStatusUpdates(ctx context.Context, rt *runtime.Runtime, statuses []*St
 			}
 		}
 
-		roundChanges, roundNewURNs, err := writeStatusUpdateRound(ctx, rt, round)
+		var roundChanges []*StatusChange
+		var roundNewURNs []*contactNewURNs
+		roundChanges, roundNewURNs, err = writeStatusUpdateRound(ctx, rt, round)
 		if err != nil {
-			return nil, err
+			unwritten = append(round, rest...)
+			break
 		}
 
 		changes = append(changes, roundChanges...)
@@ -803,15 +843,15 @@ func WriteStatusUpdates(ctx context.Context, rt *runtime.Runtime, statuses []*St
 		statuses = rest
 	}
 
-	// queued once all rounds are written so that a contact whose statuses span rounds - delivered and read for the
-	// same message arriving together - is only queued one task. Best-effort - the statuses themselves are written.
+	// queued after the rounds so that a contact whose statuses span rounds - delivered and read for the same message
+	// arriving together - is only queued one task. Best-effort - the statuses themselves are written.
 	if len(newURNs) > 0 {
 		if err := queueStatusNewURNs(ctx, rt, newURNs); err != nil {
 			slog.Error("error queuing new URNs from status updates", "error", err)
 		}
 	}
 
-	return changes, nil
+	return changes, unwritten, err
 }
 
 // writes a set of status updates, containing at most one per message. Returns the changes in message status, and the

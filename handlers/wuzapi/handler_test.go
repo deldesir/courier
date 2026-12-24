@@ -150,7 +150,7 @@ func (e *testEnv) receive(t *testing.T, contentType, body string, headers map[st
 	}
 
 	in := channels.NewReceived(e.channel).As(channels.ReceiveKindAny)
-	clog := models.NewChannelLogForIncoming(models.ChannelLogTypeReceive, e.channel, nil, e.handler.RedactValues(e.channel))
+	clog := models.NewChannelLog(models.ChannelLogTypeReceive, e.channel, nil, e.handler.RedactValues(e.channel))
 
 	err := e.handler.receive(context.Background(), e.channel, req, in, clog)
 	return in, clog, err
@@ -163,7 +163,7 @@ func (e *testEnv) message(t *testing.T, event string) (*models.MsgIn, *models.Ch
 	payload, err := parseWebhook(req, []byte(event))
 	require.NoError(t, err)
 
-	clog := models.NewChannelLogForIncoming(models.ChannelLogTypeReceive, e.channel, nil, e.handler.RedactValues(e.channel))
+	clog := models.NewChannelLog(models.ChannelLogTypeReceive, e.channel, nil, e.handler.RedactValues(e.channel))
 	msg, err := e.handler.receiveMessage(context.Background(), e.channel, payload, clog)
 	return msg, clog, err
 }
@@ -174,7 +174,7 @@ func (e *testEnv) statuses(t *testing.T, event string) ([]*models.StatusUpdate, 
 	payload, err := parseWebhook(req, []byte(event))
 	require.NoError(t, err)
 
-	clog := models.NewChannelLogForIncoming(models.ChannelLogTypeReceive, e.channel, nil, nil)
+	clog := models.NewChannelLog(models.ChannelLogTypeReceive, e.channel, nil, nil)
 	return receiveReceipt(e.channel, payload, clog)
 }
 
