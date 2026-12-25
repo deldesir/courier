@@ -232,13 +232,9 @@ func TestReceiveMessage(t *testing.T) {
 	assert.Equal(t, 1, in.Len())
 	assert.Empty(t, clog.Errors)
 
-	// the message is marked read at the bridge as soon as it's accepted
-	reqs := env.bridge.Requests()
-	require.Len(t, reqs, 1)
-	assert.Equal(t, "/chat/markread", reqs[0].Path)
-	assert.Equal(t, testToken, reqs[0].Auth)
-	assert.Equal(t, map[string]any{"Id": []any{"3EB0A1B2C3"}, "ChatPhone": "12065551212", "SenderPhone": "12065551212"}, reqs[0].Body)
-	assert.Len(t, clog.HttpLogs, 1)
+	// receiving a message doesn't mark it read: the phone the number is on keeps its badge until the channel answers
+	assert.Empty(t, env.bridge.Requests())
+	assert.Empty(t, clog.HttpLogs)
 
 	// the same event posted as JSON, which is how a bridge configured for that posts it
 	in, _, err = env.receive(t, "application/json", textMessageEvent, nil)
@@ -330,12 +326,12 @@ func TestReceiveMedia(t *testing.T) {
 	assert.Len(t, msg.Attachments(), 1)
 	assert.Empty(t, clog.Errors)
 
-	// each accepted message was marked read, and the last one downloaded first
-	assert.Equal(t, []string{"/chat/markread", "/chat/markread", "/chat/downloadimage", "/chat/markread"}, env.bridge.Paths())
+	// only the last one had to be downloaded, and none was marked read
+	assert.Equal(t, []string{"/chat/downloadimage"}, env.bridge.Paths())
 	assert.Equal(t, map[string]any{
 		"Url": "https://mmg.whatsapp.net/v/t62.7118-24/abc?ccb=11-4", "DirectPath": "/v/t62.7118-24/abc", "MediaKey": "a2V5", "Mimetype": "image/jpeg",
 		"FileEncSHA256": "ZW5j", "FileSHA256": "c2hh", "FileLength": float64(67),
-	}, env.bridge.Requests()[2].Body)
+	}, env.bridge.Requests()[0].Body)
 
 	// a download the bridge refuses is recorded and the text still arrives
 	env.bridge.respond = func(path string) (int, string) { return 500, `{"code":500,"error":"no session","success":false}` }
@@ -459,9 +455,8 @@ func TestReceiveSignature(t *testing.T) {
 	assert.Equal(t, 0, in.Len())
 	assert.Equal(t, []string{"request_unauthenticated"}, logCodes(clog))
 
-	// nothing rejected was marked read
-	reqs := env.bridge.Requests()
-	assert.Len(t, reqs, 1)
+	// nothing of this reached the bridge
+	assert.Empty(t, env.bridge.Requests())
 
 	// a channel without a key accepts unsigned webhooks
 	legacy := newTestEnv(t, nil)
@@ -718,6 +713,48 @@ func TestSendErrors(t *testing.T) {
 	_, _, err = unconfigured.send(t, "hi", nil, nil)
 	assert.Equal(t, channels.ErrChannelConfig, err)
 	assert.Empty(t, unconfigured.bridge.Requests())
+}
+
+func TestSendMarksRead(t *testing.T) {
+	env := newTestEnv(t, nil)
+
+	reply := func(answers string) (*models.ChannelLog, error) {
+		msg := test.NewMockMsg("0191e180-7d60-7000-aded-7d8b151cbd5b", env.channel, "whatsapp:12065551212", "Answer", nil)
+		msg.ResponseToExternalID_ = answers
+		clog := models.NewChannelLogForSend(msg, env.handler.RedactValues(env.channel))
+		return clog, env.handler.Send(context.Background(), msg, &channels.SendResult{}, clog)
+	}
+
+	// the message a reply answers is marked read once the reply has gone out
+	_, err := reply("3EB0A1B2C3")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"/chat/send/text", "/chat/markread"}, env.bridge.Paths())
+	read := env.bridge.Requests()[1]
+	assert.Equal(t, testToken, read.Auth)
+	assert.Equal(t, map[string]any{"Id": []any{"3EB0A1B2C3"}, "ChatPhone": "12065551212", "SenderPhone": "12065551212"}, read.Body)
+
+	// a message that answers none marks nothing
+	_, err = reply("")
+	require.NoError(t, err)
+	assert.Equal(t, "/chat/send/text", env.bridge.Paths()[2])
+	assert.Len(t, env.bridge.Paths(), 3)
+
+	// a reply that didn't go out leaves the message unread
+	env.bridge.respond = func(string) (int, string) { return 500, `` }
+	_, err = reply("3EB0A1B2C3")
+	assert.Error(t, err)
+	assert.Equal(t, "/chat/send/text", env.bridge.Paths()[3])
+	assert.Len(t, env.bridge.Paths(), 4)
+
+	// and one that did isn't failed by a mark that wasn't taken
+	env.bridge.respond = func(path string) (int, string) {
+		if path == "/chat/markread" {
+			return 500, `{"code":500,"error":"failure marking messages as read","success":false}`
+		}
+		return 200, `{"code":200,"data":{"Details":"Sent","Id":"3EB0ABC123"},"success":true}`
+	}
+	_, err = reply("3EB0A1B2C3")
+	assert.NoError(t, err)
 }
 
 func TestSendEvent(t *testing.T) {
