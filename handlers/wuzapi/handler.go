@@ -317,12 +317,8 @@ func (h *handler) receiveMessage(ctx context.Context, channel *models.Channel, p
 		return nil, channels.Ignore("ignoring message with no text or media")
 	}
 
-	// mark it read at WhatsApp now that we've accepted it, so the contact sees their ticks turn blue while the reply
-	// is being produced. Best effort: a failure is in the log and doesn't stop the message.
-	if event.Info.ID != "" {
-		h.markRead(ctx, channel, urn, []string{event.Info.ID}, clog)
-	}
-
+	// it isn't marked read here: the phone the number is on keeps its badge, and the contact sees blue ticks, only once
+	// the channel answers - see Send and SendEvent
 	m := models.NewIncomingMsg(channel, urn, text, event.Info.ID, clog).WithContactName(event.Info.PushName)
 	if attachment != "" {
 		m.WithAttachment(attachment)
@@ -582,14 +578,25 @@ func (h *handler) markRead(ctx context.Context, channel *models.Channel, urn urn
 	}
 }
 
-// Send implements the channels.Handler interface. Each attachment goes as its own media message, the text as the
-// caption of the last one that can carry one - or as its own message, interactive if it has quick replies.
+// Send implements the channels.Handler interface. Once a reply has gone out, the message it answers is marked read.
 func (h *handler) Send(ctx context.Context, msg *models.MsgOut, res *channels.SendResult, clog *models.ChannelLog) error {
 	b, err := bridgeFor(msg.Channel())
 	if err != nil {
 		return err
 	}
+	if err := h.sendParts(ctx, b, msg, res, clog); err != nil {
+		return err
+	}
 
+	if answered := msg.ResponseToExternalID(); answered != "" {
+		h.markRead(ctx, msg.Channel(), msg.URN(), []string{answered}, clog)
+	}
+	return nil
+}
+
+// sendParts sends a message as the bridge takes it. Each attachment goes as its own media message, the text as the
+// caption of the last one that can carry one - or as its own message, interactive if it has quick replies.
+func (h *handler) sendParts(ctx context.Context, b *bridge, msg *models.MsgOut, res *channels.SendResult, clog *models.ChannelLog) error {
 	phone := strings.TrimPrefix(msg.URN().Path(), "+")
 
 	attachments, err := h.resolveAttachments(ctx, msg, clog)
