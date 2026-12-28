@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -282,6 +283,40 @@ func TestReceiveMessageVariants(t *testing.T) {
 			assert.Equal(t, tc.text, msg.Text())
 			assert.Equal(t, tc.urn, msg.URN())
 			assert.Empty(t, clog.Errors)
+		})
+	}
+}
+
+// WhatsApp's own mark of a forwarded message reaches a flow as @input.payload.forwarded, and is there either way
+func TestReceiveForwarded(t *testing.T) {
+	env := newTestEnv(t, nil)
+
+	event := func(message string) string {
+		return `{"type":"Message","event":{"Info":{"Chat":"12065551212@s.whatsapp.net","Sender":"12065551212@s.whatsapp.net","ID":"3EB0F"},"Message":` + message + `}}`
+	}
+
+	tcs := []struct {
+		label     string
+		message   string
+		forwarded bool
+	}{
+		{"typed", `{"conversation":"hi"}`, false},
+		{"typed with a link", `{"extendedTextMessage":{"text":"hi"}}`, false},
+		{"reply to a message", `{"extendedTextMessage":{"text":"hi","contextInfo":{"stanzaID":"3EB0E","quotedMessage":{"conversation":"before"}}}}`, false},
+		{"forwarded", `{"extendedTextMessage":{"text":"hi","contextInfo":{"forwardingScore":1,"isForwarded":true}}}`, true},
+		{"forwarded many times", `{"extendedTextMessage":{"text":"hi","contextInfo":{"forwardingScore":127}}}`, true},
+		{"forwarded inside ephemeral", `{"ephemeralMessage":{"message":{"extendedTextMessage":{"text":"hi","contextInfo":{"isForwarded":true}}}}}`, true},
+		{"image", `{"imageMessage":{"URL":"https://mmg.whatsapp.net/v/abc","mimetype":"image/jpeg","caption":"hi"}}`, false},
+		{"forwarded image", `{"imageMessage":{"URL":"https://mmg.whatsapp.net/v/abc","mimetype":"image/jpeg","caption":"hi","contextInfo":{"forwardingScore":2,"isForwarded":true}}}`, true},
+		{"forwarded document", `{"documentWithCaptionMessage":{"message":{"documentMessage":{"URL":"https://mmg.whatsapp.net/v/abc","mimetype":"application/pdf","caption":"hi","contextInfo":{"isForwarded":true}}}}}`, true},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.label, func(t *testing.T) {
+			msg, _, err := env.message(t, event(tc.message))
+			require.NoError(t, err)
+			assert.Equal(t, "hi", msg.Text())
+			assert.JSONEq(t, `{"forwarded":`+strconv.FormatBool(tc.forwarded)+`}`, string(msg.Payload_))
 		})
 	}
 }
