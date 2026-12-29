@@ -117,7 +117,8 @@ type receiptEvent struct {
 type message struct {
 	Conversation        string `json:"conversation"`
 	ExtendedTextMessage *struct {
-		Text string `json:"text"`
+		Text        string       `json:"text"`
+		ContextInfo *contextInfo `json:"contextInfo"`
 	} `json:"extendedTextMessage"`
 
 	ImageMessage    *mediaMessage `json:"imageMessage"`
@@ -156,6 +157,12 @@ type wrappedMessage struct {
 	Message *message `json:"message"`
 }
 
+// contextInfo is the part of what WhatsApp says about where a message comes from that we read
+type contextInfo struct {
+	IsForwarded     bool   `json:"isForwarded"`
+	ForwardingScore uint32 `json:"forwardingScore"`
+}
+
 // mediaMessage is a media message's caption, plus what the bridge needs to download it for us
 type mediaMessage struct {
 	Caption       string `json:"caption"`
@@ -166,6 +173,8 @@ type mediaMessage struct {
 	FileEncSHA256 string `json:"fileEncSHA256"`
 	FileSHA256    string `json:"fileSHA256"`
 	FileLength    uint64 `json:"fileLength"`
+
+	ContextInfo *contextInfo `json:"contextInfo"`
 }
 
 // what a reply to a native flow button carries in its params
@@ -320,6 +329,11 @@ func (h *handler) receiveMessage(ctx context.Context, channel *models.Channel, p
 	// it isn't marked read here: the phone the number is on keeps its badge, and the contact sees blue ticks, only once
 	// the channel answers - see Send and SendEvent
 	m := models.NewIncomingMsg(channel, urn, text, event.Info.ID, clog).WithContactName(event.Info.PushName)
+
+	// a flow reads this as @input.payload.forwarded. It's set either way, so that a flow can tell a message somebody
+	// wrote from one we said nothing about.
+	m.WithPayload(jsonx.MustMarshal(map[string]bool{"forwarded": isForwarded(msg)}))
+
 	if attachment != "" {
 		m.WithAttachment(attachment)
 	}
@@ -410,6 +424,17 @@ func unwrap(m *message) *message {
 		m = wrapper.Message
 	}
 	return nil
+}
+
+// isForwarded returns whether WhatsApp marks a message as forwarded, i.e. as somebody else's words
+func isForwarded(m *message) bool {
+	marked := func(c *contextInfo) bool { return c != nil && (c.IsForwarded || c.ForwardingScore > 0) }
+
+	if m.ExtendedTextMessage != nil && marked(m.ExtendedTextMessage.ContextInfo) {
+		return true
+	}
+	media, _ := mediaOf(m)
+	return media != nil && marked(media.ContextInfo)
 }
 
 // messageText returns the text of a message: what was typed, what was tapped, or a media caption
